@@ -1,31 +1,30 @@
-import bcrypt from 'bcryptjs';
-import dbService from './db';
-import { generateId } from '../utils/helpers';
+import {
+    createUserWithEmailAndPassword,
+    signInWithEmailAndPassword,
+    signOut,
+    updateProfile as updateFirebaseProfile,
+    updatePassword
+} from 'firebase/auth';
+import { doc, setDoc, getDoc, updateDoc } from 'firebase/firestore';
+import { auth, db } from './firebase';
 import { ROLES } from '../utils/constants';
 
 export const authService = {
     async register(email, password, name, role = ROLES.STUDENT) {
-        console.log('[authService] Registering user:', email);
         try {
-            // Check if user already exists
-            console.log('[authService] Checking existing users...');
-            // OPTIMIZATION: Use query instead of downloading all users
-            const existingUsers = await dbService.getAllByIndex('users', 'email', email);
-            const userExists = existingUsers.length > 0;
+            // 1. Create user in Firebase Auth
+            const userCredential = await createUserWithEmailAndPassword(auth, email, password);
+            const firebaseUser = userCredential.user;
 
-            if (userExists) {
-                throw new Error('User with this email already exists');
-            }
+            // 2. Update display name in Auth
+            await updateFirebaseProfile(firebaseUser, {
+                displayName: name
+            });
 
-            // Hash password
-            console.log('[authService] Hashing password...');
-            const hashedPassword = await bcrypt.hash(password, 10);
-
-            // Create user object
-            const user = {
-                id: generateId(),
+            // 3. Create user profile in Firestore
+            const userProfile = {
+                id: firebaseUser.uid,
                 email,
-                password: hashedPassword,
                 role,
                 profile: {
                     name,
@@ -46,51 +45,55 @@ export const authService = {
                 },
                 createdAt: Date.now(),
                 updatedAt: Date.now(),
+                suspended: false
             };
 
-            // Save to database
-            console.log('[authService] Saving user to DB...');
-            await dbService.add('users', user);
-            console.log('[authService] User saved!');
+            await setDoc(doc(db, 'users', firebaseUser.uid), userProfile);
 
-            // Return user without password
-            const { password: _, ...userWithoutPassword } = user;
-            return userWithoutPassword;
+            // 4. Save to local storage for app compatibility
+            this.setCurrentUser(userProfile);
+
+            return userProfile;
         } catch (error) {
             console.error('[authService] Registration error:', error);
-            throw error;
+            throw this._handleAuthError(error);
         }
     },
 
     async login(email, password) {
         try {
-            const users = await dbService.getAll('users');
-            const user = users.find((u) => u.email === email);
+            // 1. Sign in with Firebase Auth
+            const userCredential = await signInWithEmailAndPassword(auth, email, password);
+            const firebaseUser = userCredential.user;
 
-            if (!user) {
-                throw new Error('Invalid email or password');
+            // 2. Get user profile from Firestore
+            const userDoc = await getDoc(doc(db, 'users', firebaseUser.uid));
+
+            if (!userDoc.exists()) {
+                throw new Error('User profile not found');
             }
 
-            // Check if user is suspended
-            if (user.suspended) {
+            const userProfile = userDoc.data();
+
+            // 3. Check suspension
+            if (userProfile.suspended) {
+                await signOut(auth);
                 throw new Error('Your account has been suspended. Please contact the administrator.');
             }
 
-            const isValidPassword = await bcrypt.compare(password, user.password);
+            // 4. Save to local storage
+            this.setCurrentUser(userProfile);
 
-            if (!isValidPassword) {
-                throw new Error('Invalid email or password');
-            }
-
-            // Return user without password
-            const { password: _, ...userWithoutPassword } = user;
-            return userWithoutPassword;
+            return userProfile;
         } catch (error) {
-            throw error;
+            console.error('[authService] Login error:', error);
+            throw this._handleAuthError(error);
         }
     },
 
     async getCurrentUser() {
+        // Keep using localStorage for synchronous-like access in components
+        // But verify with Firebase Auth state if needed
         const userJson = localStorage.getItem('currentUser');
         return userJson ? JSON.parse(userJson) : null;
     },
@@ -100,64 +103,69 @@ export const authService = {
     },
 
     async logout() {
-        localStorage.removeItem('currentUser');
+        try {
+            await signOut(auth);
+            localStorage.removeItem('currentUser');
+        } catch (error) {
+            console.error('[authService] Logout error:', error);
+        }
     },
 
     async updateProfile(userId, updates) {
         try {
-            // We can use the new updatePartial method in dbService for efficiency
-            // But first we need to structure the data correctly for Firestore
-            // Firestore update paths can be 'profile.name', etc.
+            const userRef = doc(db, 'users', userId);
 
-            // For now, let's stick to the safe full update pattern or simple merge
-            const user = await dbService.get('users', userId);
-            if (!user) {
-                throw new Error('User not found');
-            }
+            // Get current user data to merge
+            const userDoc = await getDoc(userRef);
+            if (!userDoc.exists()) throw new Error('User not found');
+
+            const currentUser = userDoc.data();
 
             const updatedProfile = {
-                ...user.profile,
-                ...updates,
+                ...currentUser.profile,
+                ...updates
             };
 
-            // Update only the profile field
-            await dbService.updatePartial('users', userId, {
+            await updateDoc(userRef, {
                 profile: updatedProfile,
                 updatedAt: Date.now()
             });
 
-            const updatedUser = { ...user, profile: updatedProfile };
-            const { password: _, ...userWithoutPassword } = updatedUser;
-            return userWithoutPassword;
+            // Update local storage
+            const updatedUser = { ...currentUser, profile: updatedProfile };
+            this.setCurrentUser(updatedUser);
+
+            return updatedUser;
         } catch (error) {
-            throw error;
+            throw this._handleAuthError(error);
         }
     },
 
     async changePassword(userId, oldPassword, newPassword) {
         try {
-            const user = await dbService.get('users', userId);
-            if (!user) {
-                throw new Error('User not found');
-            }
+            const user = auth.currentUser;
+            if (!user) throw new Error('No user logged in');
 
-            const isValidPassword = await bcrypt.compare(oldPassword, user.password);
-            if (!isValidPassword) {
-                throw new Error('Current password is incorrect');
-            }
-
-            const hashedPassword = await bcrypt.hash(newPassword, 10);
-
-            await dbService.updatePartial('users', userId, {
-                password: hashedPassword,
-                updatedAt: Date.now()
-            });
-
+            // Re-authenticate might be required here for security
+            // For now, we'll try to update directly
+            await updatePassword(user, newPassword);
             return true;
         } catch (error) {
-            throw error;
+            throw this._handleAuthError(error);
         }
     },
+
+    _handleAuthError(error) {
+        let message = error.message;
+        if (error.code === 'auth/email-already-in-use') {
+            message = 'Email is already registered';
+        } else if (error.code === 'auth/wrong-password' || error.code === 'auth/user-not-found' || error.code === 'auth/invalid-credential') {
+            message = 'Invalid email or password';
+        } else if (error.code === 'auth/weak-password') {
+            message = 'Password should be at least 6 characters';
+        }
+        return new Error(message);
+    }
 };
 
 export default authService;

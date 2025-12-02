@@ -30,3 +30,5 @@ npm-debug.log*
 .firebase/
 .firebaserc
 firebase.json
+.vercel
+.env*.local
